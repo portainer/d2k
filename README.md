@@ -4,7 +4,7 @@ d2k lets Docker tooling manage a single Kubernetes namespace. It exposes the Doc
 
 Enable `D2K_SWARM_MODE=true` and the same endpoint emulates a Docker Swarm cluster instead, translating Swarm API calls (services, stacks, tasks, secrets, configs) into Kubernetes Deployments and resources.
 
-d2k 1.3.0 serves Docker Engine API **1.44 to 1.52**, as Docker Engine 29 does: its routes are generated from Docker's 1.52 specification, and clients negotiate the version as they do with a Docker daemon. Upgrading from 1.2.x changes the defaults (mutual TLS, Docker host mode): see [Upgrading from d2k 1.2.x](#upgrading-from-d2k-12x).
+d2k 1.3.2 serves Docker Engine API **1.44 to 1.52**, as Docker Engine 29 does: its routes are generated from Docker's 1.52 specification, and clients negotiate the version as they do with a Docker daemon. Upgrading from 1.2.x changes the defaults (mutual TLS, Docker host mode): see [Upgrading from d2k 1.2.x](#upgrading-from-d2k-12x).
 
 ### Requirements
 
@@ -287,11 +287,11 @@ d2k runs inside the target cluster namespace using a ServiceAccount bound to a n
 
 ### With Portainer
 
-Portainer Business Edition 3.0 installs d2k for you. On a Kubernetes environment connected through an Edge agent (3.0.0 or later), add a D2K environment (**Environments › Add environment › D2K**): Portainer deploys `portainer/d2k:1.3.0` in Docker host or Swarm mode into its own namespace, and reaches it through the Edge agent with the client certificate from the `d2k-client` Secret. The D2K environment then works as a Docker standalone or Swarm environment, and its containers show in the Kubernetes environment's Applications.
+Portainer Business Edition 3.0 and later install d2k for you. On a Kubernetes environment connected through an Edge agent (3.0.0 or later), add a D2K environment (**Environments › Add environment › D2K**): Portainer deploys d2k (`portainer/d2k:1.3.2` from Portainer 3.2) in Docker host or Swarm mode into its own namespace, and reaches it through the Edge agent with the client certificate from the `d2k-client` Secret. The D2K environment then works as a Docker standalone or Swarm environment, and its containers show in the Kubernetes environment's Applications.
 
 ### By hand
 
-d2k serves the Docker API over mutual TLS. In `deploy/kubernetes.yaml`, set the image to a released version (`portainer/d2k:1.3.0`) rather than `:latest`, which moves only when a release is promoted, and set `D2K_TLS_SANS` to every DNS name and IP address clients use to reach d2k (comma-separated). Check first that the cluster accepts d2k's own pod: a d2k that can't start can't report why. Its pod already fits the `restricted` Pod Security level, so only a custom admission rule can refuse it. Create the namespace first, so the cluster's defaults apply to the check (a dry run creates nothing, and the namespaced objects need it), then let the API server name any refusal:
+d2k serves the Docker API over mutual TLS. In `deploy/kubernetes.yaml`, set the image to a released version (`portainer/d2k:1.3.2`) rather than `:latest`, which moves only when a release is promoted, and set `D2K_TLS_SANS` to every DNS name and IP address clients use to reach d2k (comma-separated). Check first that the cluster accepts d2k's own pod: a d2k that can't start can't report why. Its pod already fits the `restricted` Pod Security level, so only a custom admission rule can refuse it. Create the namespace first, so the cluster's defaults apply to the check (a dry run creates nothing, and the namespaced objects need it), then let the API server name any refusal:
 
 ```bash
 kubectl create namespace d2k
@@ -315,7 +315,7 @@ On its first start without a `d2k-tls` Secret, d2k creates its certificates: a C
 To use your own CA instead (to keep the CA key, or to issue several client certificates), create the `d2k-tls` Secret before applying the manifest; d2k then uses it and creates no certificates:
 
 ```bash
-docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/out" -w /out portainer/d2k:1.3.0 \
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/out" -w /out portainer/d2k:1.3.2 \
   pki init --san d2k.d2k.svc.cluster.local,d2k.example.com --out d2k-pki
 kubectl create namespace d2k
 kubectl -n d2k create secret generic d2k-tls --from-file=d2k-pki/server
