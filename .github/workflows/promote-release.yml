@@ -47,6 +47,7 @@ jobs:
   update-latest:
     name: update-latest
     runs-on: ubuntu-latest
+    environment: portainer
     needs: [check-promotion]
     if: needs.check-promotion.outputs.skip != 'true'
     steps:
