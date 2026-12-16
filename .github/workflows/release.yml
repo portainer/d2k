@@ -76,6 +76,7 @@ jobs:
   publish-images:
     name: publish-images
     runs-on: ubuntu-latest
+    environment: portainer
     needs: [create-release]
     steps:
       - name: "[preparation] checkout the current branch"

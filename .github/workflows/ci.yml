@@ -66,6 +66,9 @@ jobs:
   build:
     name: build
     runs-on: ubuntu-latest
+    environment:
+      name: portainerci
+      deployment: false
     needs: [tag, test]
     steps:
       - name: "[preparation] checkout the current branch"
