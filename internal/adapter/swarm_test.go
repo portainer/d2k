@@ -351,3 +351,35 @@ func TestServiceVolumeNamesSharingAPVCName(t *testing.T) {
 		t.Errorf("inspect of another name for the service's volume = %v, want not found", err)
 	}
 }
+
+func TestServiceMountsLongVolumeNames(t *testing.T) {
+	base := strings.Repeat("a", 70)
+	legacy := legacyLongPVC(base, base)
+	a, client := newTestAdapter(t, legacy)
+	ctx := context.Background()
+	spec := `{"Name":"web","TaskTemplate":{"ContainerSpec":{"Image":"nginx","Mounts":[` +
+		`{"Type":"volume","Source":"` + base + `","Target":"/work"},{"Type":"volume","Source":"` + base + `-env","Target":"/env"}]}}}`
+	if _, err := a.SwarmCreateService(ctx, strings.NewReader(spec)); err != nil {
+		t.Fatal(err)
+	}
+	d, err := client.AppsV1().Deployments(testNamespace).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := map[string]string{}
+	for _, v := range d.Spec.Template.Spec.Volumes {
+		if v.PersistentVolumeClaim != nil {
+			claims[v.Name] = v.PersistentVolumeClaim.ClaimName
+		}
+	}
+	got := map[string]string{}
+	for _, m := range d.Spec.Template.Spec.Containers[0].VolumeMounts {
+		got[m.MountPath] = claims[m.Name]
+	}
+	if got["/work"] != legacy.Name || got["/env"] != volumeClaimName(base+"-env") {
+		t.Fatalf("mounted PVCs = %v, want the existing one on /work and a new one on /env", got)
+	}
+	if _, err := a.InspectVolume(ctx, base+"-env"); err != nil {
+		t.Errorf("inspect of the service's new volume = %v", err)
+	}
+}

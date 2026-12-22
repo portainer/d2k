@@ -193,7 +193,7 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 		return "", nil, fmt.Errorf("unable to resolve port mappings: %w", err)
 	}
 
-	volumes, volumeMounts, volumeNames, volumeWarnings, err := namedVolumeMounts(opts.Binds)
+	volumes, volumeMounts, volumeNames, volumeWarnings, err := a.namedVolumeMounts(ctx, opts.Binds)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1461,7 +1461,7 @@ func publishedServiceName(name string) string {
 // Docker volume name of each PVC, which CreateContainer creates if missing,
 // as Docker does on run. Host path binds are not supported and produce a
 // warning.
-func namedVolumeMounts(binds []string) ([]corev1.Volume, []corev1.VolumeMount, map[string]string, []string, error) {
+func (a *KubernetesDockerAdapter) namedVolumeMounts(ctx context.Context, binds []string) ([]corev1.Volume, []corev1.VolumeMount, map[string]string, []string, error) {
 	var volumes []corev1.Volume
 	var mounts []corev1.VolumeMount
 	names := map[string]string{}
@@ -1476,7 +1476,10 @@ func namedVolumeMounts(binds []string) ([]corev1.Volume, []corev1.VolumeMount, m
 			warnings = append(warnings, fmt.Sprintf("bind mount %q ignored: host paths are not supported by d2k", bind))
 			continue
 		}
-		claim := sanitiseResourceName(source)
+		claim, err := a.resolveVolumeClaimName(ctx, source)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
 		names[claim] = source
 
 		name := fmt.Sprintf("volume-%d", len(volumes))
