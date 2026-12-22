@@ -12,8 +12,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/portainer/d2k/internal/errdefs"
+	"github.com/portainer/d2k/internal/types"
 )
 
 func TestRemoveVolumeNotFound(t *testing.T) {
@@ -275,6 +277,162 @@ func TestCreateVolumeConcurrentlyWhileOldOneIsTerminating(t *testing.T) {
 	for i, err := range errs {
 		if err != nil {
 			t.Errorf("create %d once the old PVC is gone = %v, want the volume", i, err)
+		}
+	}
+}
+
+func TestLongVolumeNamesGetTheirOwnPVCs(t *testing.T) {
+	a, client := newTestAdapter(t)
+	ctx := context.Background()
+	base := strings.Repeat("a", 70)
+	names := []string{base, base + "-env", strings.Repeat("a", 63)}
+	for _, name := range names {
+		if _, err := a.CreateVolume(ctx, CreateVolumeOptions{Name: name}); err != nil {
+			t.Fatalf("create %q = %v", name, err)
+		}
+		if vol, err := a.CreateVolume(ctx, CreateVolumeOptions{Name: name}); err != nil || vol.Name != name {
+			t.Fatalf("create %q again = %+v, %v, want the volume", name, vol, err)
+		}
+	}
+	pvcs, err := client.CoreV1().PersistentVolumeClaims(testNamespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pvcs.Items) != len(names) {
+		t.Fatalf("got %d PVCs, want %d", len(pvcs.Items), len(names))
+	}
+	if err := a.RemoveVolume(ctx, base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.InspectVolume(ctx, base); !errdefs.IsNotFound(err) {
+		t.Fatalf("inspect removed volume = %v, want not found", err)
+	}
+	if vol, err := a.InspectVolume(ctx, base+"-env"); err != nil || vol.Name != base+"-env" {
+		t.Fatalf("inspect the other volume = %+v, %v", vol, err)
+	}
+}
+
+func TestVolumeClaimName(t *testing.T) {
+	for _, name := range []string{"data", "demo_data", strings.Repeat("a", 63)} {
+		if got := volumeClaimName(name); got != sanitiseResourceName(name) {
+			t.Errorf("volumeClaimName(%q) = %q, want the name earlier releases used", name, got)
+		}
+	}
+	for _, name := range []string{strings.Repeat("a", 64), strings.Repeat("a", 51) + strings.Repeat("_", 5) + strings.Repeat("B", 20)} {
+		if got := volumeClaimName(name); len(validation.IsDNS1123Label(got)) > 0 {
+			t.Errorf("volumeClaimName(%q) = %q, want a DNS label", name, got)
+		}
+	}
+}
+
+// legacyLongPVC is the PVC an earlier release created for a long volume
+// name, recorded in annotations unless recorded is empty.
+func legacyLongPVC(name, recorded string) *corev1.PersistentVolumeClaim {
+	claim := sanitiseResourceName(name)
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: claim, Namespace: testNamespace, Labels: managedLabels(claim),
+	}}
+	if recorded != "" {
+		pvc.Annotations = map[string]string{types.AnnotationDockerName: recorded}
+	}
+	return pvc
+}
+
+func TestLongVolumeOfEarlierReleaseIsKept(t *testing.T) {
+	base := strings.Repeat("a", 70)
+	for _, recorded := range []string{base, ""} {
+		t.Run("recorded="+recorded, func(t *testing.T) {
+			legacy := legacyLongPVC(base, recorded)
+			a, client := newTestAdapter(t, legacy)
+			ctx := context.Background()
+			if _, err := a.CreateVolume(ctx, CreateVolumeOptions{Name: base}); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := a.CreateContainer(ctx, RunOptions{Name: "db", Image: "postgres", Binds: []string{base + ":/data"}}); err != nil {
+				t.Fatal(err)
+			}
+			pvcs, err := client.CoreV1().PersistentVolumeClaims(testNamespace).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(pvcs.Items) != 1 {
+				t.Fatalf("got %d PVCs, want only the existing one", len(pvcs.Items))
+			}
+			d, err := client.AppsV1().Deployments(testNamespace).Get(ctx, "db", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := d.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ClaimName; got != legacy.Name {
+				t.Fatalf("container mounts PVC %q, want the existing %q", got, legacy.Name)
+			}
+			if err := a.RemoveVolume(ctx, base); !errdefs.IsConflict(err) {
+				t.Fatalf("remove of a volume in use = %v, want conflict", err)
+			}
+			if err := a.RemoveContainer(ctx, "db"); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.RemoveVolume(ctx, base); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.InspectVolume(ctx, base); !errdefs.IsNotFound(err) {
+				t.Fatalf("inspect removed volume = %v, want not found", err)
+			}
+		})
+	}
+}
+
+func TestLongVolumeNextToOneOfAnEarlierRelease(t *testing.T) {
+	base := strings.Repeat("a", 70)
+	legacy := legacyLongPVC(base, base)
+	a, _ := newTestAdapter(t, legacy)
+	ctx := context.Background()
+	if _, err := a.InspectVolume(ctx, base+"-env"); !errdefs.IsNotFound(err) {
+		t.Fatalf("inspect before create = %v, want not found", err)
+	}
+	for _, name := range []string{base + "-env", base} {
+		if vol, err := a.CreateVolume(ctx, CreateVolumeOptions{Name: name}); err != nil || vol.Name != name {
+			t.Fatalf("create %q = %+v, %v", name, vol, err)
+		}
+	}
+}
+
+func TestLongVolumeWhileOneOfAnEarlierReleaseIsTerminating(t *testing.T) {
+	base := strings.Repeat("a", 70)
+	legacy := legacyLongPVC(base, base)
+	now := metav1.Now()
+	legacy.DeletionTimestamp = &now
+	legacy.Finalizers = []string{"kubernetes.io/pvc-protection"}
+	a, client := newTestAdapter(t, legacy)
+	ctx := context.Background()
+	if _, err := a.CreateVolume(ctx, CreateVolumeOptions{Name: base}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.CoreV1().PersistentVolumeClaims(testNamespace).Get(ctx, volumeClaimName(base), metav1.GetOptions{}); err != nil {
+		t.Fatalf("PVC of the new volume: %v", err)
+	}
+}
+
+func TestContainerMountsLongVolumeNames(t *testing.T) {
+	a, client := newTestAdapter(t)
+	ctx := context.Background()
+	base := strings.Repeat("a", 70)
+	if _, _, err := a.CreateContainer(ctx, RunOptions{Name: "job", Image: "busybox", Binds: []string{base + ":/work", base + "-env:/env"}}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := client.AppsV1().Deployments(testNamespace).Get(ctx, "job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, m := range containerMounts(*d) {
+		got[m.Destination] = m.Name
+	}
+	if want := map[string]string{"/work": base, "/env": base + "-env"}; !maps.Equal(got, want) {
+		t.Fatalf("mounts = %v, want %v", got, want)
+	}
+	for _, name := range []string{base, base + "-env"} {
+		if _, err := a.InspectVolume(ctx, name); err != nil {
+			t.Errorf("volume %q not created: %v", name, err)
 		}
 	}
 }

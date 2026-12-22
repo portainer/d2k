@@ -2,6 +2,8 @@ package adapter
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -164,11 +166,71 @@ func (a *KubernetesDockerAdapter) createPVCVolume(ctx context.Context, opts Crea
 	return a.createPVC(ctx, opts.Name, pvc)
 }
 
+// volumeClaimName returns the name of the PVC for a new volume. PVC names may
+// be longer than 63 characters, but this one is also a label value and a pod
+// volume name. A longer name is cut and ends in a digest of the whole Docker
+// name, so volumes that differ only past the cut get their own PVCs.
+func volumeClaimName(name string) string {
+	if len(name) <= 63 {
+		return sanitiseResourceName(name)
+	}
+	sum := sha256.Sum256([]byte(name))
+	return strings.TrimRight(truncate(sanitiseResourceName(name), 52), "-") + "-" + hex.EncodeToString(sum[:5])
+}
+
+// findVolumeClaim returns the PVC that backs volume name, or a not found
+// error. Earlier releases cut long names without a digest: their PVCs keep
+// that name, and are found by it unless they are being deleted, as a new
+// volume does not need to wait for their name.
+func (a *KubernetesDockerAdapter) findVolumeClaim(ctx context.Context, name string) (*corev1.PersistentVolumeClaim, error) {
+	notFound := errdefs.NotFound(fmt.Errorf("no such volume: %s", name))
+	legacy := sanitiseResourceName(name)
+	if legacy == "" {
+		return nil, notFound
+	}
+	claims := []string{volumeClaimName(name)}
+	if legacy != claims[0] {
+		claims = append(claims, legacy)
+	}
+	for i, claim := range claims {
+		pvc, err := a.client.CoreV1().PersistentVolumeClaims(a.namespace).Get(ctx, claim, metav1.GetOptions{})
+		if errors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("unable to get PVC for volume %q: %w", name, err)
+		}
+		if i > 0 && pvc.DeletionTimestamp != nil {
+			continue
+		}
+		// Volumes whose Docker names map to the same PVC name are different
+		// volumes; volumes created before the name was recorded match any of them.
+		_, recorded := pvc.Annotations[types.AnnotationDockerName]
+		if pvc.Labels[types.LabelManagedBy] == types.LabelManagedByValue && (!recorded || recordedName(pvc.ObjectMeta) == name) {
+			return pvc, nil
+		}
+	}
+	return nil, notFound
+}
+
+// resolveVolumeClaimName returns the name of the PVC that backs volume name,
+// or the one it gets when created.
+func (a *KubernetesDockerAdapter) resolveVolumeClaimName(ctx context.Context, name string) (string, error) {
+	pvc, err := a.findVolumeClaim(ctx, name)
+	if errdefs.IsNotFound(err) {
+		return volumeClaimName(name), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return pvc.Name, nil
+}
+
 // volumeMeta returns the metadata of the PVC for a new volume. The Docker
 // name, labels and driver options are recorded verbatim in annotations, as
 // Kubernetes names and label values cannot hold all of them.
 func (a *KubernetesDockerAdapter) volumeMeta(opts CreateVolumeOptions) (metav1.ObjectMeta, error) {
-	name := sanitiseResourceName(opts.Name)
+	name := volumeClaimName(opts.Name)
 	labels := managedLabels(name)
 	addDockerLabels(labels, opts.Labels)
 	annotations := map[string]string{types.AnnotationDockerName: opts.Name}
@@ -192,6 +254,13 @@ func (a *KubernetesDockerAdapter) volumeMeta(opts CreateVolumeOptions) (metav1.O
 // retries the create, rather than handing back a claim about to be garbage
 // collected or refusing a recreate Docker would have let through.
 func (a *KubernetesDockerAdapter) createPVC(ctx context.Context, name string, pvc *corev1.PersistentVolumeClaim) (*volume.Volume, error) {
+	claim, err := a.resolveVolumeClaimName(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if claim != pvc.Name {
+		return a.InspectVolume(ctx, name)
+	}
 	created, err := a.client.CoreV1().PersistentVolumeClaims(a.namespace).Create(ctx, pvc, metav1.CreateOptions{})
 	if errors.IsAlreadyExists(err) {
 		old, getErr := a.client.CoreV1().PersistentVolumeClaims(a.namespace).Get(ctx, pvc.Name, metav1.GetOptions{})
@@ -297,31 +366,19 @@ func (a *KubernetesDockerAdapter) ReferencedVolumes(ctx context.Context) (map[st
 
 // InspectVolume implements docker volume inspect.
 func (a *KubernetesDockerAdapter) InspectVolume(ctx context.Context, name string) (*volume.Volume, error) {
-	notFound := errdefs.NotFound(fmt.Errorf("no such volume: %s", name))
-	pvc, err := a.client.CoreV1().PersistentVolumeClaims(a.namespace).Get(ctx, sanitiseResourceName(name), metav1.GetOptions{})
-	if errors.IsNotFound(err) {
-		return nil, notFound
-	}
+	pvc, err := a.findVolumeClaim(ctx, name)
 	if err != nil {
-		return nil, fmt.Errorf("unable to get PVC for volume %q: %w", name, err)
+		return nil, err
 	}
-
-	// Volumes whose Docker names map to the same PVC name are different
-	// volumes; volumes created before the name was recorded match any of them.
-	_, recorded := pvc.Annotations[types.AnnotationDockerName]
-	if pvc.Labels[types.LabelManagedBy] != types.LabelManagedByValue || (recorded && recordedName(pvc.ObjectMeta) != name) {
-		return nil, notFound
-	}
-
 	return pvcToVolume(*pvc), nil
 }
 
 // RemoveVolume implements docker volume rm.
 func (a *KubernetesDockerAdapter) RemoveVolume(ctx context.Context, name string) error {
-	if _, err := a.InspectVolume(ctx, name); err != nil {
+	pvc, err := a.findVolumeClaim(ctx, name)
+	if err != nil {
 		return err
 	}
-	claim := sanitiseResourceName(name)
 
 	// As in Docker, a volume a container uses, even a stopped one, stays.
 	deployments, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
@@ -331,7 +388,7 @@ func (a *KubernetesDockerAdapter) RemoveVolume(ctx context.Context, name string)
 	var users []string
 	for _, d := range deployments.Items {
 		if slices.ContainsFunc(d.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool {
-			return v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == claim
+			return v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == pvc.Name
 		}) {
 			users = append(users, containerID(d.UID))
 		}
@@ -340,7 +397,7 @@ func (a *KubernetesDockerAdapter) RemoveVolume(ctx context.Context, name string)
 		return errdefs.Conflict(fmt.Errorf("remove %s: volume is in use - [%s]", name, strings.Join(users, ", ")))
 	}
 
-	if err := a.client.CoreV1().PersistentVolumeClaims(a.namespace).Delete(ctx, claim, metav1.DeleteOptions{}); err != nil {
+	if err := a.client.CoreV1().PersistentVolumeClaims(a.namespace).Delete(ctx, pvc.Name, metav1.DeleteOptions{}); err != nil {
 		return fmt.Errorf("unable to delete PVC %q: %w", name, err)
 	}
 
