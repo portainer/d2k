@@ -549,7 +549,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 				if err != nil {
 					return nil, err
 				}
-				mountName = pvcName
+				mountName = fmt.Sprintf("volume-%d", len(volumes))
 				// Create a fallback PVC if it doesn't exist yet.
 				existing, pvcErr := a.client.CoreV1().PersistentVolumeClaims(a.namespace).Get(ctx, pvcName, metav1.GetOptions{})
 				if pvcErr == nil {
